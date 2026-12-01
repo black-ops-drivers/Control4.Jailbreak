@@ -2275,6 +2275,8 @@ f:close()
             }
         }
 
+        // Cloud customer auth is tried first, then a local account as a fallback. If both
+        // fail, the cloud error is surfaced since that is the likely account type.
         private string GetJwtToken(JailbreakInputs inputs)
         {
             if (!string.IsNullOrEmpty(_cachedJwtToken))
@@ -2282,8 +2284,8 @@ f:close()
                 return _cachedJwtToken;
             }
 
-            string customerEmail = null;
-            string customerPassword = null;
+            string username = null;
+            string password = null;
 
             void ShowLoginDialog()
             {
@@ -2291,8 +2293,8 @@ f:close()
                 {
                     if (loginDialog.ShowDialog(FindForm()) == DialogResult.OK)
                     {
-                        customerEmail = loginDialog.Username;
-                        customerPassword = loginDialog.Password;
+                        username = loginDialog.Username;
+                        password = loginDialog.Password;
                     }
                 }
             }
@@ -2306,11 +2308,32 @@ f:close()
                 ShowLoginDialog();
             }
 
-            if (string.IsNullOrEmpty(customerEmail) || string.IsNullOrEmpty(customerPassword))
+            if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password))
             {
                 throw new Exception("No customer credentials provided!");
             }
 
+            try
+            {
+                _cachedJwtToken = RequestCloudJwt(inputs, username, password);
+            }
+            catch (Exception cloudError)
+            {
+                try
+                {
+                    _cachedJwtToken = RequestLocalJwtWithElevation(inputs, username, password);
+                }
+                catch
+                {
+                    throw cloudError;
+                }
+            }
+
+            return _cachedJwtToken;
+        }
+
+        private string RequestCloudJwt(JailbreakInputs inputs, string email, string password)
+        {
             using (var client = CreateHttpClient())
             {
                 client.DefaultRequestHeaders.Add("Accept", "application/json");
@@ -2320,8 +2343,8 @@ f:close()
                 {
                     applicationkey = "78f6791373d61bea49fdb9fb8897f1f3af193f11",
                     env = "Prod",
-                    email = customerEmail,
-                    pwd = customerPassword,
+                    email,
+                    pwd = password,
                     dev = false
                 };
                 var json = serializer.Serialize(requestData);
@@ -2338,12 +2361,113 @@ f:close()
                 if (serializer.DeserializeObject(responseContent) is Dictionary<string, object> responseData &&
                     responseData.TryGetValue("token", out var value))
                 {
-                    _cachedJwtToken = value.ToString();
-                    return _cachedJwtToken;
+                    return value.ToString();
                 }
 
                 throw new Exception($"JWT response did not contain a token: {responseContent}");
             }
+        }
+
+        private string RequestLocalJwtWithElevation(JailbreakInputs inputs, string username, string password)
+        {
+            var token = RequestLocalJwt(inputs, username, password);
+
+            // A non-admin account's token lacks /director; elevate once (UPDATE_USER is
+            // persistent) and re-issue so the next token carries it.
+            if (!JwtGrantsDirector(token))
+            {
+                ElevateToSuperuser(inputs, token, username);
+                token = RequestLocalJwt(inputs, username, password);
+            }
+
+            return token;
+        }
+
+        private string RequestLocalJwt(JailbreakInputs inputs, string username, string password)
+        {
+            using (var client = CreateHttpClient())
+            {
+                client.DefaultRequestHeaders.Add("Accept", "application/json");
+
+                var serializer = new JavaScriptSerializer();
+                var json = serializer.Serialize(new { user = username, password });
+                var content = new System.Net.Http.StringContent(json, Encoding.UTF8, "application/json");
+
+                var response = client
+                    .PostAsync($"https://{UrlHost(inputs.IpAddress)}:443/api/v1/localjwt", content).Result;
+                var responseContent = response.Content.ReadAsStringAsync().Result;
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    throw new Exception($"Local JWT auth failed (HTTP {(int)response.StatusCode}): {responseContent}");
+                }
+
+                if (serializer.DeserializeObject(responseContent) is Dictionary<string, object> responseData &&
+                    responseData.TryGetValue("token", out var value))
+                {
+                    return value.ToString();
+                }
+
+                throw new Exception($"JWT response did not contain a token: {responseContent}");
+            }
+        }
+
+        private void ElevateToSuperuser(JailbreakInputs inputs, string token, string username)
+        {
+            using (var client = CreateHttpClient())
+            {
+                client.DefaultRequestHeaders.Add("Accept", "application/json");
+                client.DefaultRequestHeaders.Add("Authorization", $"Bearer {token}");
+
+                var serializer = new JavaScriptSerializer();
+                var query = Uri.EscapeDataString("{\"control\":\"control4_agent_identity\"}");
+                var itemsResponse = client
+                    .GetAsync($"https://{UrlHost(inputs.IpAddress)}:443/api/v1/items?q={query}").Result;
+                itemsResponse.EnsureSuccessStatusCode();
+
+                var itemsContent = itemsResponse.Content.ReadAsStringAsync().Result;
+                if (!(serializer.DeserializeObject(itemsContent) is object[] items) || items.Length == 0 ||
+                    !(items[0] is Dictionary<string, object> identityAgent) ||
+                    !identityAgent.TryGetValue("id", out var identityAgentId))
+                {
+                    throw new Exception("Could not find the identity agent to elevate account permissions.");
+                }
+
+                var commandData = new
+                {
+                    command = "UPDATE_USER",
+                    tParams = new { USERNAME = username, SUPERUSER = true },
+                    async = false
+                };
+                var content = new System.Net.Http.StringContent(
+                    serializer.Serialize(commandData), Encoding.UTF8, "application/json");
+
+                var response = client
+                    .PutAsync($"https://{UrlHost(inputs.IpAddress)}:443/api/v1/items/{identityAgentId}/commands",
+                        content).Result;
+                response.EnsureSuccessStatusCode();
+            }
+        }
+
+        private static bool JwtGrantsDirector(string token)
+        {
+            var parts = token?.Split('.');
+            if (parts == null || parts.Length < 2) return false;
+            try
+            {
+                var payloadJson = Encoding.UTF8.GetString(Base64UrlDecode(parts[1]));
+                if (new JavaScriptSerializer().DeserializeObject(payloadJson) is Dictionary<string, object> payload &&
+                    payload.TryGetValue("Permissions", out var permissions))
+                {
+                    return permissions?.ToString().Split(',').Contains("/director") == true;
+                }
+            }
+            catch
+            {
+                // Treat an unreadable token as missing the permission so elevation is attempted.
+            }
+
+            return false;
         }
 
         // -------------------------------------------------------------------
