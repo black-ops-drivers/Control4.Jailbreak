@@ -1073,6 +1073,19 @@ namespace Garry.Control4.Jailbreak.UI
             public bool BlockSplitIo { get; }
         }
 
+        // Brackets an IPv6 literal for use in a URL (RFC 3986); otherwise its colons
+        // read as a port. IPv4 and hostnames pass through unchanged.
+        private static string UrlHost(string host)
+        {
+            if (IPAddress.TryParse(host, out var ip) &&
+                ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+            {
+                return "[" + host.Replace("%", "%25") + "]";
+            }
+
+            return host;
+        }
+
         private ConnectionInfo SshConnection(JailbreakInputs inputs)
         {
             var authMethods = new List<AuthenticationMethod>
@@ -1982,7 +1995,7 @@ namespace Garry.Control4.Jailbreak.UI
                     {
                         // Ignore TLS cert errors (self-signed controller cert)
                         ServicePointManager.ServerCertificateValidationCallback = (s, c, ch, e) => true;
-                        var json = client.DownloadString($"https://{ipAddress}/api/v1/platform_status");
+                        var json = client.DownloadString($"https://{UrlHost(ipAddress)}/api/v1/platform_status");
                         return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
                     }
                 }
@@ -1993,7 +2006,7 @@ namespace Garry.Control4.Jailbreak.UI
                     {
                         using (var client = new WebClient())
                         {
-                            var json = client.DownloadString($"http://{ipAddress}:3000/api/v1/platform_status");
+                            var json = client.DownloadString($"http://{UrlHost(ipAddress)}:3000/api/v1/platform_status");
                             return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
                         }
                     }
@@ -2141,7 +2154,7 @@ namespace Garry.Control4.Jailbreak.UI
                 client.DefaultRequestHeaders.Add("Accept", "application/json");
                 client.DefaultRequestHeaders.Add("Authorization", $"Bearer {GetJwtToken(inputs)}");
 
-                var response = client.GetAsync($"https://{inputs.IpAddress}:443/api/v1/items").Result;
+                var response = client.GetAsync($"https://{UrlHost(inputs.IpAddress)}:443/api/v1/items").Result;
                 response.EnsureSuccessStatusCode();
 
                 var content = response.Content.ReadAsStringAsync().Result;
@@ -2230,7 +2243,7 @@ f:close()
                     {
                         var content = new System.Net.Http.StringContent(json, Encoding.UTF8, "application/json");
                         var response = client
-                            .PostAsync($"https://{inputs.IpAddress}:443/api/v1/items/{driverId}/commands", content).Result;
+                            .PostAsync($"https://{UrlHost(inputs.IpAddress)}:443/api/v1/items/{driverId}/commands", content).Result;
                         response.EnsureSuccessStatusCode();
                         accepted++;
                     }
@@ -2257,7 +2270,7 @@ f:close()
                 client.DefaultRequestHeaders.Add("Authorization", $"Bearer {GetJwtToken(inputs)}");
 
                 var response = client
-                    .GetAsync($"https://{inputs.IpAddress}:443/api/v1/sysman/ssh?command=pkill%20-HUP%20sshd").Result;
+                    .GetAsync($"https://{UrlHost(inputs.IpAddress)}:443/api/v1/sysman/ssh?command=pkill%20-HUP%20sshd").Result;
                 response.EnsureSuccessStatusCode();
             }
         }
@@ -2314,7 +2327,7 @@ f:close()
                 var json = serializer.Serialize(requestData);
                 var content = new System.Net.Http.StringContent(json, Encoding.UTF8, "application/json");
 
-                var response = client.PostAsync($"https://{inputs.IpAddress}:443/api/v1/jwt", content).Result;
+                var response = client.PostAsync($"https://{UrlHost(inputs.IpAddress)}:443/api/v1/jwt", content).Result;
                 var responseContent = response.Content.ReadAsStringAsync().Result;
 
                 if (!response.IsSuccessStatusCode)
