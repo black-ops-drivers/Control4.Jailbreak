@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Keep POSIX shell scripts with Unix LF line endings on Windows checkouts
+*.sh text eol=lf
