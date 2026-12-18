@@ -473,9 +473,11 @@ namespace Garry.Control4.Jailbreak.UI
 
                 foreach (var line in output.Replace("\r\n", "\n").Split('\n'))
                 {
-                    if (line.StartsWith("ARMED") || line.StartsWith("INFECTED") || line.Contains("<-- infection"))
+                    if (line.StartsWith("ARMED") || line.StartsWith("INFECTED") ||
+                        line.Contains("<-- infection") || line.Contains("<-- ARMED") || line.Contains("<-- unit was LOCKED"))
                         log.WriteError(line + "\n");
-                    else if (line.StartsWith("PREVIOUSLY INFECTED") || line.StartsWith("POSSIBLE PAST INFECTION") || line.Contains("<--"))
+                    else if (line.StartsWith("PREVIOUSLY INFECTED") || line.StartsWith("POSSIBLE PAST INFECTION") ||
+                             line.StartsWith("NO INDICATORS FOUND, BUT") || line.Contains("<--"))
                         log.WriteWarning(line + "\n");
                     else if (line.StartsWith("NO INDICATORS FOUND"))
                         log.WriteSuccess(line + "\n");
@@ -487,8 +489,10 @@ namespace Garry.Control4.Jailbreak.UI
 
                 var reportFolder = Constants.C4DiagReportsFolder;
                 Directory.CreateDirectory(reportFolder);
+                // IPv6 addresses contain ':', which Windows does not allow in file names.
+                var safeHost = string.Concat(inputs.IpAddress.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '-' : c));
                 var reportPath = Path.Combine(reportFolder,
-                    $"c4diag-{inputs.IpAddress}-{DateTime.Now:yyyy-MM-dd_HHmm}.txt");
+                    $"c4diag-{safeHost}-{DateTime.Now:yyyy-MM-dd_HHmm}.txt");
                 File.WriteAllText(reportPath, output, new UTF8Encoding(false));
 
                 log.WriteHeader("DONE");
