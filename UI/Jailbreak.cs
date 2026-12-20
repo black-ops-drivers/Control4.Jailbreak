@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -117,6 +118,21 @@ namespace Garry.Control4.Jailbreak.UI
         {
             _mainWindow = mainWindow;
 
+            // Tolerate the controller's self-signed cert, but only for the controller itself.
+            // WebClient (platform_status poll, SOAP calls, management-pack download) routes through
+            // ServicePointManager, so a process-wide "accept everything" callback would also disable
+            // validation for services.control4.com. Scope it to the last-checked controller IP and
+            // let real validation apply everywhere else. Set once here instead of on every poll.
+            ServicePointManager.ServerCertificateValidationCallback = (sender, cert, chain, errors) =>
+            {
+                if (errors == System.Net.Security.SslPolicyErrors.None) return true;
+                var host = (sender as HttpWebRequest)?.RequestUri?.Host
+                           ?? (sender as string)
+                           ?? (sender as ServicePoint)?.Address?.Host;
+                return host != null && _lastCheckedIp != null &&
+                       string.Equals(host, _lastCheckedIp, StringComparison.OrdinalIgnoreCase);
+            };
+
             InitializeComponent();
             checkBoxBlockSplitIo.CheckedChanged += checkBoxBlockSplitIo_CheckedChanged;
             Username.TextChanged += OnUsernameChanged;
@@ -153,7 +169,7 @@ namespace Garry.Control4.Jailbreak.UI
             if (!string.IsNullOrEmpty(settings.LastMacAddress))
                 MacAddress.Text = settings.LastMacAddress;
             if (!string.IsNullOrEmpty(settings.LastPassword))
-                Password.Text = settings.LastPassword;
+                Password.Text = UnprotectPassword(settings.LastPassword);
 
             _loading = false;
 
@@ -713,11 +729,11 @@ namespace Garry.Control4.Jailbreak.UI
             }
 
             File.WriteAllText($"{Constants.CertsFolder}/ext.conf",
-                @"[v3_client]\n" +
-                $@"subjectAltName=DNS:{Constants.CertificateCn}\n" +
-                @"extendedKeyUsage=clientAuth,serverAuth\n" +
-                @"basicConstraints=CA:FALSE\n" +
-                @"keyUsage=digitalSignature,keyEncipherment");
+                "[v3_client]\n" +
+                $"subjectAltName=DNS:{Constants.CertificateCn}\n" +
+                "extendedKeyUsage=clientAuth,serverAuth\n" +
+                "basicConstraints=CA:FALSE\n" +
+                "keyUsage=digitalSignature,keyEncipherment\n");
 
             log.WriteNormal("Signing certificate...\n");
             exitCode = RunProcessPrintOutput(
@@ -1939,9 +1955,12 @@ namespace Garry.Control4.Jailbreak.UI
 
         private static void UploadFile(ScpClient scp, SshClient ssh, string remoteFilename, string fileContents)
         {
-            var remoteDirectory = Path.GetDirectoryName(remoteFilename);
+            // Remote paths are absolute POSIX paths. Path.GetDirectoryName would turn the
+            // separators into backslashes on Windows, so derive the directory by hand and quote it.
+            var idx = remoteFilename.LastIndexOf('/');
+            var remoteDirectory = idx > 0 ? remoteFilename.Substring(0, idx) : "/";
 
-            var mkdirResult = ssh.RunCommand($"mkdir -p {remoteDirectory}");
+            var mkdirResult = ssh.RunCommand($"mkdir -p '{remoteDirectory}'");
             if (mkdirResult.ExitStatus != 0)
             {
                 throw new Exception($"Failed to create directory {remoteDirectory}: exit {mkdirResult.ExitStatus}");
@@ -1993,8 +2012,8 @@ namespace Garry.Control4.Jailbreak.UI
                 {
                     using (var client = new WebClient())
                     {
-                        // Ignore TLS cert errors (self-signed controller cert)
-                        ServicePointManager.ServerCertificateValidationCallback = (s, c, ch, e) => true;
+                        // TLS cert errors for the controller are tolerated by the scoped
+                        // ServicePointManager callback installed in the constructor.
                         var json = client.DownloadString($"https://{UrlHost(ipAddress)}/api/v1/platform_status");
                         return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
                     }
@@ -2093,9 +2112,44 @@ namespace Garry.Control4.Jailbreak.UI
             var settings = Properties.Settings.Default;
             settings.LastIpAddress = IpAddress.Text;
             settings.LastUsername = Username.Text;
-            settings.LastPassword = Password.Text;
+            settings.LastPassword = ProtectPassword(Password.Text);
             settings.LastMacAddress = MacAddress.Text;
             settings.Save();
+        }
+
+        // The controller password is persisted in per-user application settings. Wrap it with DPAPI
+        // (CurrentUser scope) so it isn't stored in plaintext. Both helpers fail soft: if DPAPI is
+        // unavailable the plaintext round-trips, and a stored value that isn't DPAPI-protected (e.g.
+        // written by a pre-DPAPI build) is returned as-is so existing settings keep working.
+        private static string ProtectPassword(string plaintext)
+        {
+            if (string.IsNullOrEmpty(plaintext)) return "";
+            try
+            {
+                var bytes = ProtectedData.Protect(
+                    Encoding.UTF8.GetBytes(plaintext), null, DataProtectionScope.CurrentUser);
+                return Convert.ToBase64String(bytes);
+            }
+            catch
+            {
+                return plaintext;
+            }
+        }
+
+        private static string UnprotectPassword(string stored)
+        {
+            if (string.IsNullOrEmpty(stored)) return "";
+            try
+            {
+                var bytes = ProtectedData.Unprotect(
+                    Convert.FromBase64String(stored), null, DataProtectionScope.CurrentUser);
+                return Encoding.UTF8.GetString(bytes);
+            }
+            catch
+            {
+                // Legacy plaintext value, or not decryptable by this user — use it as-is.
+                return stored;
+            }
         }
 
         private void WorkoutPassword()
@@ -2599,6 +2653,20 @@ f:close()
                         return;
                     }
                 }
+
+                // Defense-in-depth: the MD5 above only guards against a corrupted download (the
+                // checksum comes from the same SOAP response as the URL). Before executing the
+                // installer, require a valid Authenticode signature that chains to a trusted root,
+                // so a tampered or unsigned binary is never launched.
+                log.WriteHeader("VERIFY SIGNATURE");
+                log.WriteNormal("Verifying Authenticode signature... ");
+                if (!AuthenticodeVerifier.IsTrusted(tempFile, out var signatureError))
+                {
+                    log.WriteError($"failed: {signatureError}\n");
+                    log.WriteError("The installer is not signed by a trusted publisher. Aborting.\n");
+                    return;
+                }
+                log.WriteSuccess("OK\n");
 
                 log.WriteHeader("INSTALL");
                 log.WriteNormal("Launching installer... ");
@@ -3257,22 +3325,27 @@ f:close()
                 EnvironmentVariables = { ["OPENSSL_CONF"] = Path.GetFullPath(Constants.OpenSslConfig) }
             };
 
-            var process = Process.Start(startInfo);
-            if (process == null)
+            using (var process = new Process { StartInfo = startInfo })
             {
-                log.WriteError($"Failed to start {exe} {arguments}\n");
-                return -1;
+                // Drain stdout and stderr concurrently via async callbacks. Reading one stream to end
+                // before the other (as the previous code did) can deadlock when the child fills the
+                // other pipe's buffer. LogWindow.WriteTrace marshals to the UI thread, so the two
+                // callback threads serialize there safely.
+                process.OutputDataReceived += (s, e) => { if (e.Data != null) log.WriteTrace(e.Data + "\n"); };
+                process.ErrorDataReceived += (s, e) => { if (e.Data != null) log.WriteTrace(e.Data + "\n"); };
+
+                if (!process.Start())
+                {
+                    log.WriteError($"Failed to start {exe} {arguments}\n");
+                    return -1;
+                }
+
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                process.WaitForExit();
+
+                return process.ExitCode;
             }
-
-            log.WriteTrace(process.StandardOutput.ReadToEnd());
-            log.WriteTrace(process.StandardError.ReadToEnd());
-
-            process.WaitForExit();
-
-            log.WriteTrace(process.StandardError.ReadToEnd());
-            log.WriteTrace(process.StandardOutput.ReadToEnd());
-
-            return process.ExitCode;
         }
 
         private static string RunProcessGetOutput(string exe, string arguments)
@@ -3338,6 +3411,136 @@ f:close()
             }
 
             base.OnMouseDown(mevent);
+        }
+    }
+
+    /// <summary>
+    /// Verifies a file's Authenticode signature via WinVerifyTrust (WINTRUST_ACTION_GENERIC_VERIFY_V2).
+    /// Returns true only when the file is signed and the signing cert chains to a root the machine
+    /// trusts. Revocation checking is disabled so the check makes no network calls.
+    /// </summary>
+    internal static class AuthenticodeVerifier
+    {
+        private static readonly Guid WINTRUST_ACTION_GENERIC_VERIFY_V2 =
+            new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+
+        private const uint WTD_UI_NONE = 2;
+        private const uint WTD_REVOKE_NONE = 0;
+        private const uint WTD_CHOICE_FILE = 1;
+        private const uint WTD_STATEACTION_VERIFY = 1;
+        private const uint WTD_STATEACTION_CLOSE = 2;
+        private const uint WTD_SAFER_FLAG = 0x100;
+
+        private const uint TRUST_E_NOSIGNATURE = 0x800B0100;
+        private const uint TRUST_E_BAD_DIGEST = 0x80096010;
+        private const uint TRUST_E_SUBJECT_NOT_TRUSTED = 0x800B0004;
+        private const uint CERT_E_UNTRUSTEDROOT = 0x800B0109;
+        private const uint CERT_E_EXPIRED = 0x800B0101;
+        private const uint CERT_E_REVOKED = 0x800B010C;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINTRUST_FILE_INFO
+        {
+            public uint cbStruct;
+            [MarshalAs(UnmanagedType.LPWStr)] public string pcwszFilePath;
+            public IntPtr hFile;
+            public IntPtr pgKnownSubject;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINTRUST_DATA
+        {
+            public uint cbStruct;
+            public IntPtr pPolicyCallbackData;
+            public IntPtr pSIPClientData;
+            public uint dwUIChoice;
+            public uint fdwRevocationChecks;
+            public uint dwUnionChoice;
+            public IntPtr pFile;
+            public uint dwStateAction;
+            public IntPtr hWVTStateData;
+            public IntPtr pwszURLReference;
+            public uint dwProvFlags;
+            public uint dwUIContext;
+            public IntPtr pSignatureSettings;
+        }
+
+        [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint WinVerifyTrust(IntPtr hwnd,
+            [MarshalAs(UnmanagedType.LPStruct)] Guid pgActionID, IntPtr pWVTData);
+
+        public static bool IsTrusted(string path, out string error)
+        {
+            error = null;
+
+            var fileInfo = new WINTRUST_FILE_INFO
+            {
+                cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)),
+                pcwszFilePath = path,
+                hFile = IntPtr.Zero,
+                pgKnownSubject = IntPtr.Zero
+            };
+
+            var pFile = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)));
+            var pData = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINTRUST_DATA)));
+            try
+            {
+                Marshal.StructureToPtr(fileInfo, pFile, false);
+
+                var data = new WINTRUST_DATA
+                {
+                    cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_DATA)),
+                    dwUIChoice = WTD_UI_NONE,
+                    fdwRevocationChecks = WTD_REVOKE_NONE,
+                    dwUnionChoice = WTD_CHOICE_FILE,
+                    pFile = pFile,
+                    dwStateAction = WTD_STATEACTION_VERIFY,
+                    dwProvFlags = WTD_SAFER_FLAG
+                };
+                Marshal.StructureToPtr(data, pData, false);
+
+                uint result;
+                try
+                {
+                    result = WinVerifyTrust(IntPtr.Zero, WINTRUST_ACTION_GENERIC_VERIFY_V2, pData);
+                }
+                finally
+                {
+                    // Release the state data WinVerifyTrust allocated during VERIFY.
+                    var close = (WINTRUST_DATA)Marshal.PtrToStructure(pData, typeof(WINTRUST_DATA));
+                    close.dwStateAction = WTD_STATEACTION_CLOSE;
+                    Marshal.StructureToPtr(close, pData, false);
+                    WinVerifyTrust(IntPtr.Zero, WINTRUST_ACTION_GENERIC_VERIFY_V2, pData);
+                }
+
+                if (result == 0) return true;
+                error = Describe(result);
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(pFile);
+                Marshal.FreeHGlobal(pData);
+            }
+        }
+
+        private static string Describe(uint status)
+        {
+            switch (status)
+            {
+                case TRUST_E_NOSIGNATURE: return "file is not signed";
+                case TRUST_E_BAD_DIGEST: return "signature does not match the file (tampered)";
+                case TRUST_E_SUBJECT_NOT_TRUSTED: return "signature is not trusted";
+                case CERT_E_UNTRUSTEDROOT: return "signing certificate does not chain to a trusted root";
+                case CERT_E_EXPIRED: return "signing certificate has expired";
+                case CERT_E_REVOKED: return "signing certificate was revoked";
+                default: return $"WinVerifyTrust error 0x{status:X8}";
+            }
         }
     }
 }

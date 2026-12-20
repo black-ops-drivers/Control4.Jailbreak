@@ -75,10 +75,14 @@ namespace Garry.Control4.Jailbreak.Utility
 
                 var lines = msg.Split('\n', '\r');
 
+                // A crafted or buggy LAN device can send duplicate header keys; ToDictionary would
+                // throw on those. Group case-insensitively and keep the last value for a repeated key.
                 var headers = lines.Where(x => x.Contains(":"))
-                    .ToDictionary(
+                    .GroupBy(
                         x => x.Substring(0, x.IndexOf(':')).Trim(),
-                        x => x.Substring(x.IndexOf(':') + 1).Trim());
+                        x => x.Substring(x.IndexOf(':') + 1).Trim(),
+                        StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.Last(), StringComparer.OrdinalIgnoreCase);
 
                 if (headers.Count == 0)
                     return;
@@ -90,6 +94,10 @@ namespace Garry.Control4.Jailbreak.Utility
                 };
 
                 OnResponse?.Invoke(response);
+            }
+            catch (Exception)
+            {
+                // Ignore a malformed datagram rather than tearing down discovery.
             }
             finally
             {
