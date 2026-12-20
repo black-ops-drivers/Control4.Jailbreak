@@ -331,7 +331,7 @@ namespace Garry.Control4.Jailbreak.UI
         private void ConnectToDirector(JailbreakInputs inputs, LogWindow log, out ScpClient scp, out SshClient ssh)
         {
             var connectionInfo = SshConnection(inputs);
-            scp = new ScpClient(connectionInfo);
+            scp = new ScpClient(connectionInfo, RemotePathTransformation.ShellQuote);
             ssh = new SshClient(connectionInfo);
 
             log.WriteNormal("Connecting to director via SSH/SCP... ");
@@ -360,7 +360,7 @@ namespace Garry.Control4.Jailbreak.UI
                 scp.Dispose();
                 ssh.Dispose();
                 connectionInfo = SshConnection(inputs);
-                scp = new ScpClient(connectionInfo);
+                scp = new ScpClient(connectionInfo, RemotePathTransformation.ShellQuote);
                 ssh = new SshClient(connectionInfo);
                 ConnectWithRetries(scp, log, "SCP");
                 ConnectWithRetries(ssh, log, "SSH");
@@ -1211,7 +1211,7 @@ namespace Garry.Control4.Jailbreak.UI
                 // One SCP client (files) + one SSH client (commands), reused by every helper
                 // below instead of reconnecting per operation.
                 var connectionInfo = SshConnection(inputs);
-                scp = new ScpClient(connectionInfo);
+                scp = new ScpClient(connectionInfo, RemotePathTransformation.ShellQuote);
                 ssh = new SshClient(connectionInfo);
 
                 log.WriteNormal("Connecting to director via SSH/SCP... ");
@@ -1240,7 +1240,7 @@ namespace Garry.Control4.Jailbreak.UI
                     scp.Dispose();
                     ssh.Dispose();
                     connectionInfo = SshConnection(inputs);
-                    scp = new ScpClient(connectionInfo);
+                    scp = new ScpClient(connectionInfo, RemotePathTransformation.ShellQuote);
                     ssh = new SshClient(connectionInfo);
                     ConnectWithRetries(scp, log, "SCP");
                     ConnectWithRetries(ssh, log, "SSH");
@@ -3030,7 +3030,7 @@ f:close()
             try
             {
                 var connectionInfo = SshConnection(inputs);
-                scp = new ScpClient(connectionInfo);
+                scp = new ScpClient(connectionInfo, RemotePathTransformation.ShellQuote);
                 ssh = new SshClient(connectionInfo);
 
                 log.WriteNormal("Connecting to director via SSH/SCP... ");
