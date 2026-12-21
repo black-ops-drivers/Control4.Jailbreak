@@ -47,6 +47,7 @@ namespace Garry.Control4.Jailbreak.UI
         private static readonly string[] WellKnownOpenSslPaths =
         {
             @"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+            @"C:\Program Files\OpenSSL-Win64-ARM\bin\openssl.exe",
             @"C:\Program Files\OpenSSL\bin\openssl.exe",
             @"C:\Program Files (x86)\OpenSSL-Win32\bin\openssl.exe",
             @"C:\Program Files\Git\usr\bin\openssl.exe",
