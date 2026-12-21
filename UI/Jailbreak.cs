@@ -40,9 +40,51 @@ namespace Garry.Control4.Jailbreak.UI
         // Composer install path detection
         public string ComposerInstallDir { get; private set; }
 
-        private string OpenSslExe => ComposerInstallDir != null
-            ? Path.Combine(ComposerInstallDir, @"RemoteAccess\bin\openssl.exe")
-            : null;
+        // Older Composer releases bundled openssl.exe under RemoteAccess\bin; newer ones don't,
+        // so fall back to an OpenSSL on PATH or in a well-known install location.
+        private string OpenSslExe => FindOpenSsl(ComposerInstallDir);
+
+        private static readonly string[] WellKnownOpenSslPaths =
+        {
+            @"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+            @"C:\Program Files\OpenSSL\bin\openssl.exe",
+            @"C:\Program Files (x86)\OpenSSL-Win32\bin\openssl.exe",
+            @"C:\Program Files\Git\usr\bin\openssl.exe",
+            @"C:\Program Files\Git\mingw64\bin\openssl.exe"
+        };
+
+        private static string FindOpenSsl(string composerInstallDir)
+        {
+            if (!string.IsNullOrEmpty(composerInstallDir))
+            {
+                var bundled = Path.Combine(composerInstallDir, @"RemoteAccess\bin\openssl.exe");
+                if (File.Exists(bundled))
+                    return bundled;
+            }
+
+            var pathVar = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            foreach (var dir in pathVar.Split(Path.PathSeparator))
+            {
+                try
+                {
+                    var candidate = Path.Combine(dir.Trim().Trim('"'), "openssl.exe");
+                    if (File.Exists(candidate))
+                        return candidate;
+                }
+                catch (ArgumentException)
+                {
+                    // malformed PATH entry
+                }
+            }
+
+            foreach (var path in WellKnownOpenSslPaths)
+            {
+                if (File.Exists(path))
+                    return path;
+            }
+
+            return null;
+        }
 
         private static readonly string[] WellKnownInstallPaths =
         {
@@ -65,8 +107,7 @@ namespace Garry.Control4.Jailbreak.UI
         {
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
                 return false;
-            return File.Exists(Path.Combine(dir, "ComposerPro.exe")) &&
-                   File.Exists(Path.Combine(dir, @"RemoteAccess\bin\openssl.exe"));
+            return File.Exists(Path.Combine(dir, "ComposerPro.exe"));
         }
 
         private static string DetectFromRegistry()
@@ -425,11 +466,15 @@ namespace Garry.Control4.Jailbreak.UI
                     return;
 
                 // 2. Validate prerequisites
-                if (!File.Exists(OpenSslExe))
+                var openSsl = OpenSslExe;
+                if (openSsl == null)
                 {
-                    log.WriteError($"Couldn't find {OpenSslExe} - is Composer installed?\n");
+                    log.WriteError("Couldn't find openssl.exe. Newer Composer versions no longer bundle it - " +
+                                   "install OpenSSL (e.g. 'winget install ShiningLight.OpenSSL.Light') or add it to PATH.\n");
                     return;
                 }
+
+                log.WriteNormal($"Using OpenSSL at: {openSsl}\n");
 
                 if (!File.Exists(Constants.OpenSslConfig))
                 {
@@ -617,7 +662,7 @@ namespace Garry.Control4.Jailbreak.UI
 
             if (!ValidateInstallDir(selectedDir))
             {
-                log.WriteError($"{selectedDir} doesn't contain ComposerPro.exe and openssl.exe\n");
+                log.WriteError($"{selectedDir} doesn't contain ComposerPro.exe\n");
                 return false;
             }
 
