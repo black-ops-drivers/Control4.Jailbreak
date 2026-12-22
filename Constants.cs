@@ -2,7 +2,7 @@ namespace Garry.Control4.Jailbreak
 {
     public static class Constants
     {
-        public const string Version = "9.3";
+        public const string Version = "9.4";
 
         /// <summary>
         /// The cert for composer needs to be named cacert-*.pem
@@ -13,6 +13,17 @@ namespace Garry.Control4.Jailbreak
         /// Needs to start with Composer_ and can be anything after
         /// </summary>
         public const string CertificateCn = "Composer_tech@control4.com_dev";
+
+        /// <summary>Subject DN of the generated root CA.</summary>
+        public const string CaSubject =
+            "CN=Control4 Corporation CA, O=Control4 Corporation, L=Draper, S=Utah, C=US, E=pki@control4.com";
+
+        /// <summary>Subject DN of the Composer client certificate.</summary>
+        public const string ComposerSubject = "CN=" + CertificateCn + ", L=Draper, S=Utah, C=US";
+
+        /// <summary>Subject DN of the JWT signing certificate (its CN drives the orphan-cert cleanup).</summary>
+        public const string JwtCertSubject =
+            "CN=composerexpress_auth, O=Control4 Corporation, L=Draper, S=Utah, C=US, E=pki@control4.com";
 
         /// <summary>
         /// Should always be this unless they change something internally
@@ -36,9 +47,14 @@ namespace Garry.Control4.Jailbreak
         public const int CertificateExpireDays = 3650;
 
         /// <summary>
-        /// Where OpenSSL's Config is located (it's installed with Composer)
+        /// Lifetime, in days, of the regenerated Composer client certificate.
         /// </summary>
-        public const string OpenSslConfig = @"Certs\openssl.cfg";
+        public const int ComposerCertExpireDays = 1095;
+
+        /// <summary>
+        /// Lifetime, in days, of the self-signed JWT signing certificate.
+        /// </summary>
+        public const int JwtCertExpireDays = 36500;
 
         /// <summary>
         /// Lifetime, in days, of the forged MQTT JWT (the "exp" claim). The controller's
@@ -54,6 +70,13 @@ namespace Garry.Control4.Jailbreak
         public const int JwtRefreshMarginDays = 5;
 
         /// <summary>
+        /// Permissions claim for the forged MQTT JWT. Composer 2026.11+ rejects anything but the full set
+        /// a real dealer token carries (it won't subscribe otherwise); older Composer doesn't check it.
+        /// </summary>
+        public const string JwtPermissions =
+            "/director,/remote/director,/auth/user,/remote,/storage,/sysman,/lightning,/dealer";
+
+        /// <summary>
         /// The OS version this tool was tested against.
         /// </summary>
         public const string TargetOsVersion = @"4.3.0.766029";
@@ -61,7 +84,7 @@ namespace Garry.Control4.Jailbreak
         /// <summary>
         /// The Composer version this tool was tested against.
         /// </summary>
-        public const string TargetComposerVersion = @"2026.10.28";
+        public const string TargetComposerVersion = @"2026.11.11";
 
         /// <summary>
         /// The file path to the Windows Hosts file, typically used for mapping hostnames to IP addresses.
@@ -126,10 +149,10 @@ namespace Garry.Control4.Jailbreak
         public const string UpdatesSoapNamespace = "http://services.control4.com/updates/v2_0/";
 
         /// <summary>
-        /// Bump this when cert generation parameters change (openssl.cfg, key size, subject, etc.).
-        /// Stored in Certs/.schema-version. Missing or mismatched triggers root CA regeneration.
+        /// Bump when cert generation changes (key size, subject, extensions, format). Stored in
+        /// Certs/.schema-version; a missing or mismatched value regenerates the whole local cert set.
         /// </summary>
-        public const int CertSchemaVersion = 1;
+        public const int CertSchemaVersion = 4;
 
         /// <summary>
         /// Marker file on the controller written after cert changes. Lives in /tmp so it's
@@ -175,6 +198,27 @@ namespace Garry.Control4.Jailbreak
         /// <summary>Directory holding the controller's SSH host keys.</summary>
         public const string ControllerSshDir = "/etc/ssh";
 
+        /// <summary>
+        /// DH parameters the director's TLS server (port 5021) needs to build its SSL context. Stock
+        /// OS 4.3.0 (x86v4/EA1) images ship without the file, so the connection fails; deploy it if
+        /// missing. A stock-OS gap, not a jailbreak change, so Revert leaves it in place.
+        /// </summary>
+        public const string ControllerDhParamsPem = "/etc/ssl/dh2048.pem";
+
+        /// <summary>
+        /// A fixed public 2048-bit DH parameter set (not secret, not per-host) deployed when the
+        /// controller's file is absent. Unix line endings: it lands on a Linux controller.
+        /// </summary>
+        public const string DhParams2048Pem =
+            "-----BEGIN DH PARAMETERS-----\n" +
+            "MIIBDAKCAQEA2xWK+YP+5YMTTAXAL7Vf0RALZqQxrO3qIH3sy6Uneck+wbEoVX1L\n" +
+            "Nr5x/s8Ymi3/8tlho4HSYy9S7JEQXwLu4lgAVEHKkwHKfJnnUyFptUDLVPieH3dS\n" +
+            "tNqmjeQWqce76cooJ/IcCnADIdHpN0j+f2OM2Gc8IKT//bGDtJzMESolDM0dspaI\n" +
+            "ulIKnfdBej5ff+UcaZ6uNnyjXEVfSyNd7OfVD3xi++ZfyEpOTqPeMGEQRhFrUB4+\n" +
+            "s59GX7v1G7uDldEOl2xgWR9VhoUIXRmbz1Ed0Z8yuwJn892eGjrp3hbpul0Faoke\n" +
+            "yX2TJZfXsAGz2XI0FB+oJShCzk7ZFe/xvwIBAgICAOE=\n" +
+            "-----END DH PARAMETERS-----\n";
+
         // -------------------------------------------------------------------
         // Process names
         // -------------------------------------------------------------------
@@ -198,8 +242,14 @@ namespace Garry.Control4.Jailbreak
         /// <summary>Jailbreak CA public cert (Certs folder) appended to the controller cert chains.</summary>
         public const string CaPublicPemFileName = "public.pem";
 
+        /// <summary>Jailbreak CA keypair (Certs folder), persisted as PKCS#12 and reused across runs.</summary>
+        public const string CaPfxFileName = "ca.pfx";
+
         /// <summary>Jailbreak API cert (Certs folder) appended to the controller's api.pem.</summary>
         public const string JailbreakApiPemFileName = "jailbreak_api.pem";
+
+        /// <summary>Jailbreak API (JWT) keypair (Certs folder), persisted as PKCS#12 and reused across runs.</summary>
+        public const string JailbreakApiPfxFileName = "jailbreak_api.pfx";
 
         /// <summary>Composer feature-flag cache file (under the Composer config folder).</summary>
         public const string FeaturesConfigFileName = "FeaturesConfiguration.json";
