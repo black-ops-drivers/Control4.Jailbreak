@@ -14,6 +14,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Xml.Linq;
 using Microsoft.Win32;
+using Garry.Control4.Jailbreak.Utility;
 
 namespace Garry.Control4.Jailbreak.UI
 {
@@ -39,10 +40,6 @@ namespace Garry.Control4.Jailbreak.UI
         // Composer install path detection
         public string ComposerInstallDir { get; private set; }
 
-        private string OpenSslExe => ComposerInstallDir != null
-            ? Path.Combine(ComposerInstallDir, @"RemoteAccess\bin\openssl.exe")
-            : null;
-
         private static readonly string[] WellKnownInstallPaths =
         {
             @"C:\Program Files (x86)\Control4\Composer\Pro",
@@ -64,8 +61,7 @@ namespace Garry.Control4.Jailbreak.UI
         {
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
                 return false;
-            return File.Exists(Path.Combine(dir, "ComposerPro.exe")) &&
-                   File.Exists(Path.Combine(dir, @"RemoteAccess\bin\openssl.exe"));
+            return File.Exists(Path.Combine(dir, "ComposerPro.exe"));
         }
 
         private static string DetectFromRegistry()
@@ -129,6 +125,9 @@ namespace Garry.Control4.Jailbreak.UI
             };
             SetupModeUi();
             UpdateUpdatesButton();
+            // Re-sync the button when the window regains focus, so it reflects hosts-file
+            // changes made outside this control (another instance, a manual edit).
+            _mainWindow.Activated += (s, ev) => UpdateUpdatesButton();
             Load += Jailbreak_Load;
         }
 
@@ -236,6 +235,9 @@ namespace Garry.Control4.Jailbreak.UI
             {
                 buttonJailbreak.Enabled = true;
                 _connectionTimer.Start();
+                // The run may have changed the services.control4.com block (Jailbreak re-adds it,
+                // Revert removes it), so re-sync the Allow/Block Updates button to the real state.
+                UpdateUpdatesButton();
             }
         }
 
@@ -409,27 +411,18 @@ namespace Garry.Control4.Jailbreak.UI
                     return;
 
                 // 2. Validate prerequisites
-                if (!File.Exists(OpenSslExe))
-                {
-                    log.WriteError($"Couldn't find {OpenSslExe} - is Composer installed?\n");
-                    return;
-                }
-
-                if (!File.Exists(Constants.OpenSslConfig))
-                {
-                    log.WriteError($"Couldn't find {Constants.OpenSslConfig}\n");
-                    return;
-                }
-
                 if (Process.GetProcessesByName(Constants.ComposerProcessName).Length > 0)
                 {
                     log.WriteError("ComposerPro.exe is currently running. Please close Composer and try again.\n");
                     return;
                 }
 
-                // 3. Ensure root CA certs exist (idempotent via schema version)
+                // 3. Ensure root CA certs exist (idempotent via schema version).
+                // Read the schema state once, before EnsureRootCaCerts rewrites it, so one decision
+                // gates every cert below (a bumped CertSchemaVersion regenerates the whole set).
                 log.WriteHeader("ROOT CA");
-                if (!EnsureRootCaCerts(log))
+                var certSchemaCurrent = IsCertSchemaCurrent();
+                if (!EnsureRootCaCerts(log, certSchemaCurrent))
                     return;
 
                 // 4. Generate Composer cert (always regenerate — short-lived)
@@ -439,7 +432,7 @@ namespace Garry.Control4.Jailbreak.UI
 
                 // 5. Ensure MQTT JWT signing keypair exists (OS 4.2+)
                 log.WriteHeader("JWT SIGNING KEYPAIR");
-                if (!EnsureJwtSigningKeyPair(log))
+                if (!EnsureJwtSigningKeyPair(log, certSchemaCurrent))
                     return;
 
                 // 6. Patch ComposerPro.exe.config (idempotent)
@@ -601,7 +594,7 @@ namespace Garry.Control4.Jailbreak.UI
 
             if (!ValidateInstallDir(selectedDir))
             {
-                log.WriteError($"{selectedDir} doesn't contain ComposerPro.exe and openssl.exe\n");
+                log.WriteError($"{selectedDir} doesn't contain ComposerPro.exe\n");
                 return false;
             }
 
@@ -616,7 +609,14 @@ namespace Garry.Control4.Jailbreak.UI
         // Root CA certificate generation (idempotent via schema version)
         // -------------------------------------------------------------------
 
-        private bool EnsureRootCaCerts(LogWindow log)
+        private static bool IsCertSchemaCurrent()
+        {
+            var schemaFile = $"{Constants.CertsFolder}/.schema-version";
+            return File.Exists(schemaFile) &&
+                   File.ReadAllText(schemaFile).Trim() == Constants.CertSchemaVersion.ToString();
+        }
+
+        private bool EnsureRootCaCerts(LogWindow log, bool schemaCurrent)
         {
             if (!Directory.Exists(Constants.CertsFolder))
             {
@@ -625,67 +625,56 @@ namespace Garry.Control4.Jailbreak.UI
             }
 
             var schemaFile = $"{Constants.CertsFolder}/.schema-version";
-            var needsRegeneration = true;
+            var caPfx = $"{Constants.CertsFolder}/{Constants.CaPfxFileName}";
+            var caPem = $"{Constants.CertsFolder}/{Constants.CaPublicPemFileName}";
 
-            if (File.Exists($"{Constants.CertsFolder}/{Constants.CaPublicPemFileName}") &&
-                File.Exists($"{Constants.CertsFolder}/private.key"))
+            X509Certificate2 ca = null;
+
+            var reusable = schemaCurrent && File.Exists(caPfx) && File.Exists(caPem);
+            if (reusable)
             {
-                if (File.Exists(schemaFile))
+                try
                 {
-                    var storedVersion = File.ReadAllText(schemaFile).Trim();
-                    if (storedVersion == Constants.CertSchemaVersion.ToString())
-                    {
-                        log.WriteTrace("Root CA certs exist and schema version matches — skipping.\n");
-                        needsRegeneration = false;
-                    }
-                    else
-                    {
-                        log.WriteNormal(
-                            $"Schema version changed ({storedVersion} -> {Constants.CertSchemaVersion}) — regenerating.\n");
-                    }
+                    ca = CryptoProvider.LoadPfx(caPfx, Constants.CertPassword);
+                    log.WriteTrace("Root CA exists and schema version matches — reusing.\n");
                 }
-                else
+                catch (Exception ex)
                 {
-                    log.WriteNormal("No schema version file — regenerating.\n");
+                    log.WriteWarning($"Existing CA couldn't be loaded ({ex.Message}) — regenerating.\n");
                 }
             }
             else
             {
-                log.WriteNormal("Root CA certs not found — generating.\n");
+                log.WriteNormal("Root CA not found or schema changed — generating.\n");
             }
 
-            if (needsRegeneration)
+            try
             {
-                log.WriteNormal("Generating private + public keys...\n");
-                var exitCode = RunProcessPrintOutput(
-                    log,
-                    OpenSslExe,
-                    "req -new -x509 -sha256 -nodes " +
-                    $"-days {Constants.CertificateExpireDays} " +
-                    "-newkey rsa:2048 " +
-                    $"-keyout \"{Constants.CertsFolder}/private.key\" " +
-                    "-extensions v3_ca " +
-                    "-subj \"/C=US/ST=Utah/L=Draper/O=Control4 Corporation/CN=Control4 Corporation CA/emailAddress=pki@control4.com/\" " +
-                    $"-out \"{Constants.CertsFolder}/public.pem\""
-                );
-
-                if (exitCode != 0)
+                if (ca == null)
                 {
-                    log.WriteError("Root CA generation failed.\n");
-                    return false;
+                    log.WriteNormal("Generating root CA key + certificate... ");
+                    ca = CryptoProvider.CreateCa(Constants.CaSubject, Constants.CertificateExpireDays);
+                    CryptoProvider.SavePfx(caPfx, ca, Constants.CertPassword);
+                    File.WriteAllText(caPem, CryptoProvider.ToCertPem(ca));
+                    File.WriteAllText(schemaFile, Constants.CertSchemaVersion.ToString());
+                    log.WriteSuccess("done\n");
                 }
 
-                File.WriteAllText(schemaFile, Constants.CertSchemaVersion.ToString());
-                log.WriteSuccess("Root CA generated.\n");
+                // cacert-dev.pem is the CA public cert Composer trusts.
+                log.WriteNormal($"Writing {Constants.ComposerCertName}... ");
+                File.WriteAllText($"{Constants.CertsFolder}/{Constants.ComposerCertName}",
+                    CryptoProvider.ToCertPem(ca));
+                log.WriteSuccess("done\n");
             }
-
-            log.WriteNormal($"Creating {Constants.ComposerCertName}... ");
-            var output = RunProcessGetOutput(
-                OpenSslExe,
-                $"x509 -in \"{Constants.CertsFolder}/public.pem\" -text"
-            );
-            File.WriteAllText($"{Constants.CertsFolder}/{Constants.ComposerCertName}", output);
-            log.WriteSuccess("done\n");
+            catch (Exception ex)
+            {
+                log.WriteError($"Root CA generation failed: {ex.Message}\n");
+                return false;
+            }
+            finally
+            {
+                ca?.Dispose();
+            }
 
             return true;
         }
@@ -696,69 +685,31 @@ namespace Garry.Control4.Jailbreak.UI
 
         private bool GenerateComposerCert(LogWindow log)
         {
-            log.WriteNormal("Creating signing request + key...\n");
-            var exitCode = RunProcessPrintOutput(
-                log,
-                OpenSslExe,
-                "req -new -nodes " +
-                $"-newkey rsa:2048 -keyout {Constants.CertsFolder}/composer.key " +
-                $"-subj \"/C=US/ST=Utah/L=Draper/CN={Constants.CertificateCn}\" " +
-                $"-out {Constants.CertsFolder}/composer.csr"
-            );
-
-            if (exitCode != 0)
+            var caPfx = $"{Constants.CertsFolder}/{Constants.CaPfxFileName}";
+            if (!File.Exists(caPfx))
             {
-                log.WriteError("Failed.\n");
+                log.WriteError("CA keypair not found — cannot sign the Composer certificate.\n");
                 return false;
             }
 
-            File.WriteAllText($"{Constants.CertsFolder}/ext.conf",
-                @"[v3_client]\n" +
-                $@"subjectAltName=DNS:{Constants.CertificateCn}\n" +
-                @"extendedKeyUsage=clientAuth,serverAuth\n" +
-                @"basicConstraints=CA:FALSE\n" +
-                @"keyUsage=digitalSignature,keyEncipherment");
-
-            log.WriteNormal("Signing certificate...\n");
-            exitCode = RunProcessPrintOutput(
-                log,
-                OpenSslExe,
-                "x509 -req " +
-                $"-in {Constants.CertsFolder}/composer.csr " +
-                $"-CA {Constants.CertsFolder}/public.pem " +
-                $"-CAkey {Constants.CertsFolder}/private.key " +
-                "-CAcreateserial " +
-                $"-out {Constants.CertsFolder}/composer.pem " +
-                "-days 1095 " +
-                "-sha256 " +
-                $"-extfile {Constants.CertsFolder}/ext.conf -extensions v3_client"
-            );
-            if (exitCode != 0)
+            try
             {
-                log.WriteError("Failed.\n");
+                log.WriteNormal("Generating Composer key + certificate... ");
+                using (var ca = CryptoProvider.LoadPfx(caPfx, Constants.CertPassword))
+                using (var leaf = CryptoProvider.CreateLeafSignedBy(
+                           ca, Constants.ComposerSubject, Constants.CertificateCn, Constants.ComposerCertExpireDays))
+                {
+                    var p12 = CryptoProvider.ExportPkcs12Bundle(leaf, ca, Constants.CertPassword);
+                    File.WriteAllBytes($"{Constants.CertsFolder}/{Constants.ComposerP12FileName}", p12);
+                }
+            }
+            catch (Exception ex)
+            {
+                log.WriteError($"Composer certificate generation failed: {ex.Message}\n");
                 return false;
             }
 
-            log.WriteNormal("Creating composer.p12...\n");
-            exitCode = RunProcessPrintOutput(
-                log,
-                OpenSslExe,
-                "pkcs12 " +
-                "-export " +
-                $"-out \"{Constants.CertsFolder}/composer.p12\" " +
-                $"-inkey \"{Constants.CertsFolder}/composer.key\" " +
-                $"-in \"{Constants.CertsFolder}/composer.pem\" " +
-                $"-certfile \"{Constants.CertsFolder}/public.pem\" " +
-                $"-passout pass:{Constants.CertPassword}"
-            );
-
-            if (exitCode != 0)
-            {
-                log.WriteError("Failed.\n");
-                return false;
-            }
-
-            log.WriteSuccess("Composer certificate generated.\n");
+            log.WriteSuccess("done\n");
             return true;
         }
 
@@ -766,40 +717,39 @@ namespace Garry.Control4.Jailbreak.UI
         // JWT signing keypair — used to forge MQTT auth tokens on OS 4.2+
         // -------------------------------------------------------------------
 
-        private bool EnsureJwtSigningKeyPair(LogWindow log)
+        private bool EnsureJwtSigningKeyPair(LogWindow log, bool schemaCurrent)
         {
-            var keyPath = $"{Constants.CertsFolder}/jailbreak_api.key";
+            var pfxPath = $"{Constants.CertsFolder}/{Constants.JailbreakApiPfxFileName}";
             var pemPath = $"{Constants.CertsFolder}/{Constants.JailbreakApiPemFileName}";
 
-            if (File.Exists(keyPath) && File.Exists(pemPath))
+            // Schema-gated like the root CA: a bumped version, or a pair left by a different build,
+            // regenerates cleanly so our signing key and the controller's api.pem cert can't drift apart.
+            if (schemaCurrent && File.Exists(pfxPath) && File.Exists(pemPath))
             {
-                log.WriteTrace("JWT signing keypair already exists — skipping.\n");
+                log.WriteTrace("JWT signing keypair exists and schema version matches — reusing.\n");
                 return true;
             }
 
-            log.WriteNormal("Generating JWT signing private key...\n");
-            var exitCode = RunProcessPrintOutput(log, OpenSslExe,
-                $"genrsa -out \"{keyPath}\" 2048");
-            if (exitCode != 0)
+            if (File.Exists(pfxPath) || File.Exists(pemPath))
+                log.WriteWarning("JWT signing keypair stale or schema changed — regenerating.\n");
+
+            try
             {
-                log.WriteError("Key generation failed.\n");
+                log.WriteNormal("Generating JWT signing keypair... ");
+                using (var cert = CryptoProvider.CreateSelfSigned(
+                           Constants.JwtCertSubject, Constants.JwtCertExpireDays))
+                {
+                    CryptoProvider.SavePfx(pfxPath, cert, Constants.CertPassword);
+                    File.WriteAllText(pemPath, CryptoProvider.ToCertPem(cert));
+                }
+            }
+            catch (Exception ex)
+            {
+                log.WriteError($"JWT keypair generation failed: {ex.Message}\n");
                 return false;
             }
 
-            log.WriteNormal("Generating JWT signing certificate...\n");
-            exitCode = RunProcessPrintOutput(log, OpenSslExe,
-                "req -new -x509 " +
-                $"-key \"{keyPath}\" " +
-                $"-out \"{pemPath}\" " +
-                "-days 36500 " +
-                "-subj \"/C=US/ST=Utah/L=Draper/O=Control4 Corporation/CN=composerexpress_auth/emailAddress=pki@control4.com\"");
-            if (exitCode != 0)
-            {
-                log.WriteError("Certificate generation failed.\n");
-                return false;
-            }
-
-            log.WriteSuccess("JWT signing keypair generated.\n");
+            log.WriteSuccess("done\n");
             return true;
         }
 
@@ -847,7 +797,16 @@ namespace Garry.Control4.Jailbreak.UI
                         new XElement("add",
                             new XAttribute("address", @"update2\.control4\.com")),
                         new XElement("add",
-                            new XAttribute("address", @"c4updates\.control4\.com"))
+                            new XAttribute("address", @"c4updates\.control4\.com")),
+                        // bypassonlocal doesn't cover LAN IPs, so the controller's own IP would hit the dead proxy.
+                        new XElement("add",
+                            new XAttribute("address", @"192\.168\..*")),
+                        new XElement("add",
+                            new XAttribute("address", @"10\..*")),
+                        new XElement("add",
+                            new XAttribute("address", @"172\.(1[6-9]|2[0-9]|3[01])\..*")),
+                        new XElement("add",
+                            new XAttribute("address", @"169\.254\..*"))
                     )
                 );
 
@@ -1252,6 +1211,9 @@ namespace Garry.Control4.Jailbreak.UI
 
                 PatchControllerApiPem(log, scp, ssh);
 
+                // Stock OS 4.3.0 images lack /etc/ssl/dh2048.pem; deploy it so the director's TLS (5021) works.
+                EnsureControllerDhParams(log, scp, ssh);
+
                 if (anyModified)
                 {
                     // Write reboot marker — /tmp is cleared on reboot
@@ -1283,16 +1245,32 @@ namespace Garry.Control4.Jailbreak.UI
         }
 
         /// <summary>
-        /// Appends jailbreak_api.pem to /opt/control4/etc/ssl/certs/api.pem so the mosquitto-jwt-auth
-        /// plugin (OS 4.2+) accepts JWTs signed with our keypair. Unlike the CA chain patches,
-        /// this is a per-cert append (the plugin's pem_parser iterates every BEGIN CERTIFICATE block)
-        /// and we must kill the daemon to pick up the new key — it only reads the PEM at startup.
-        /// No reboot required — sysmand respawns the daemon within ~10 seconds.
-        ///
-        /// Dedupe strategy: strip any self-signed cert with CN=composerexpress_auth before appending,
-        /// which cleans up orphaned jailbreak certs from previous runs where the local keypair was
-        /// regenerated. The production cert shares the CN but is issued by "Control4 Primary Root CA"
-        /// (Subject != Issuer), so it survives the filter.
+        /// Deploys <see cref="Constants.DhParams2048Pem"/> when the controller's file is absent or empty.
+        /// No reboot needed: the director rebuilds its SSL context on the next connection.
+        /// </summary>
+        private static void EnsureControllerDhParams(LogWindow log, ScpClient scp, SshClient ssh)
+        {
+            log.WriteNormal("Checking controller DH params... ");
+            var check = ssh.RunCommand(
+                $"[ -s {Constants.ControllerDhParamsPem} ] && echo present || echo missing");
+            if (check.Result.Trim() == "present")
+            {
+                log.WriteSuccess("present\n");
+                return;
+            }
+
+            log.WriteWarning("missing\n");
+            log.WriteNormal("Deploying dh2048.pem... ");
+            UploadFile(scp, ssh, Constants.ControllerDhParamsPem, Constants.DhParams2048Pem);
+            ssh.RunCommand($"chmod 644 {Constants.ControllerDhParamsPem}");
+            log.WriteSuccess("done\n");
+        }
+
+        /// <summary>
+        /// Appends jailbreak_api.pem to api.pem so the mosquitto-jwt-auth plugin (OS 4.2+) accepts JWTs
+        /// signed with our keypair, then restarts the daemon (it reads the PEM only at startup; sysmand
+        /// respawns it in ~10s, no reboot). First strips any self-signed composerexpress_auth cert so
+        /// orphans from earlier runs don't accumulate; the production cert is CA-issued, so it survives.
         /// </summary>
         private static void PatchControllerApiPem(LogWindow log, ScpClient scp, SshClient ssh)
         {
@@ -1721,13 +1699,7 @@ namespace Garry.Control4.Jailbreak.UI
             Directory.CreateDirectory(cacheDir);
             var cachePath = $"{cacheDir}/{commonName}.jwtcache";
 
-            // Idempotency: skip if a non-stale entry is already present.
-            if (File.Exists(cachePath) && IsJwtCacheFresh(cachePath))
-            {
-                log.WriteTrace($"JWT cache for {commonName} already fresh — skipping.\n");
-                return true;
-            }
-
+            // Always re-sign: an unexpired cached token can still carry a stale claim shape.
             var dealerUsername = ReadDealerUsername(configFolder) ?? "no";
             log.WriteNormal($"Signing MQTT JWT for {commonName}... ");
 
@@ -1842,29 +1814,45 @@ namespace Garry.Control4.Jailbreak.UI
             }
         }
 
-        /// <summary>
-        /// Builds and signs an RS256 JWT matching the shape the controller's mosquitto-jwt-auth
-        /// plugin (OS 4.2+) expects. Uses jailbreak_api.key via OpenSSL for the signature.
-        /// </summary>
+        /// <summary>Composer 2026.11 checks the claims client-side, so the token mirrors a real
+        /// cloud-issued token's shape; the identity values are placeholders.</summary>
         private string SignMqttJwt(LogWindow log, string commonName,
             DateTimeOffset issuedAt, DateTimeOffset expiresAt)
         {
-            var keyPath = $"{Constants.CertsFolder}/jailbreak_api.key";
-            if (!File.Exists(keyPath))
+            var pfxPath = $"{Constants.CertsFolder}/{Constants.JailbreakApiPfxFileName}";
+            if (!File.Exists(pfxPath))
             {
-                log.WriteError($"{keyPath} missing.\n");
+                log.WriteError($"{pfxPath} missing.\n");
                 return null;
             }
 
             var now = issuedAt.ToUnixTimeSeconds();
             var exp = expiresAt.ToUnixTimeSeconds();
+            var systemTime = issuedAt.ToUnixTimeMilliseconds();
+
+            var rand = new Random();
+            var a = rand.Next(10000, 100000);
+            var u = rand.Next(1000000, 10000000);
+            var userId = Guid.NewGuid().ToString().ToUpperInvariant();
+            const string hexChars = "0123456789abcdef";
+            var appKeyChars = new char[20];
+            for (var i = 0; i < appKeyChars.Length; i++)
+                appKeyChars[i] = hexChars[rand.Next(hexChars.Length)];
+            var appKey = new string(appKeyChars);
 
             var header = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}";
             var payload =
-                "{\"CommonName\":\"" + JsonEscape(commonName) + "\"," +
-                "\"Services\":\"director,sysman\"," +
+                "{\"Services\":\"director,sysman\"," +
+                "\"A\":" + a + "," +
                 "\"UserName\":\"CN=" + Constants.CertificateCn + ",L=Draper,ST=Utah,C=US\"," +
-                "\"Permissions\":\"/sysman,/director\"," +
+                "\"U\":" + u + "," +
+                "\"UserId\":\"" + userId + "\"," +
+                "\"DevUUID\":\"<no_device>\"," +
+                "\"AppKey\":\"" + appKey + "\"," +
+                "\"Permissions\":\"" + Constants.JwtPermissions + "\"," +
+                "\"Realm\":\"remote.control4.com:5080\"," +
+                "\"CommonName\":\"" + JsonEscape(commonName) + "\"," +
+                "\"SystemTime\":" + systemTime + "," +
                 "\"iat\":" + now + "," +
                 "\"exp\":" + exp + "}";
 
@@ -1872,38 +1860,18 @@ namespace Garry.Control4.Jailbreak.UI
             var payloadB64 = Base64Url(Encoding.UTF8.GetBytes(payload));
             var signingInput = headerB64 + "." + payloadB64;
 
-            var tempInput = Path.GetTempFileName();
-            var tempSig = Path.GetTempFileName();
             try
             {
-                File.WriteAllBytes(tempInput, Encoding.UTF8.GetBytes(signingInput));
-
-                var exitCode = RunProcessPrintOutput(log, OpenSslExe,
-                    $"dgst -sha256 -sign \"{keyPath}\" -binary -out \"{tempSig}\" \"{tempInput}\"");
-                if (exitCode != 0) return null;
-
-                var sigBytes = File.ReadAllBytes(tempSig);
-                return signingInput + "." + Base64Url(sigBytes);
+                using (var cert = CryptoProvider.LoadPfx(pfxPath, Constants.CertPassword))
+                {
+                    var sigBytes = CryptoProvider.SignRs256(cert, Encoding.UTF8.GetBytes(signingInput));
+                    return signingInput + "." + Base64Url(sigBytes);
+                }
             }
-            finally
+            catch (Exception ex)
             {
-                try
-                {
-                    File.Delete(tempInput);
-                }
-                catch
-                {
-                    /* ignore */
-                }
-
-                try
-                {
-                    File.Delete(tempSig);
-                }
-                catch
-                {
-                    /* ignore */
-                }
+                log.WriteError($"JWT signing failed: {ex.Message}\n");
+                return null;
             }
         }
 
@@ -2600,6 +2568,15 @@ f:close()
                     }
                 }
 
+                log.WriteNormal("Verifying Authenticode signature... ");
+                if (!AuthenticodeVerifier.IsTrusted(tempFile, out var signatureError))
+                {
+                    log.WriteError($"failed: {signatureError}\n");
+                    log.WriteError("The installer is not signed by a trusted publisher. Aborting.\n");
+                    return;
+                }
+                log.WriteSuccess("OK\n");
+
                 log.WriteHeader("INSTALL");
                 log.WriteNormal("Launching installer... ");
                 Process.Start(tempFile);
@@ -3243,52 +3220,6 @@ f:close()
             }
         }
 
-        private static int RunProcessPrintOutput(LogWindow log, string exe, string arguments)
-        {
-            log.WriteTrace($"{Path.GetFileName(exe)} {arguments}\n");
-
-            var startInfo = new ProcessStartInfo(exe, arguments)
-            {
-                WorkingDirectory = Environment.CurrentDirectory,
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                EnvironmentVariables = { ["OPENSSL_CONF"] = Path.GetFullPath(Constants.OpenSslConfig) }
-            };
-
-            var process = Process.Start(startInfo);
-            if (process == null)
-            {
-                log.WriteError($"Failed to start {exe} {arguments}\n");
-                return -1;
-            }
-
-            log.WriteTrace(process.StandardOutput.ReadToEnd());
-            log.WriteTrace(process.StandardError.ReadToEnd());
-
-            process.WaitForExit();
-
-            log.WriteTrace(process.StandardError.ReadToEnd());
-            log.WriteTrace(process.StandardOutput.ReadToEnd());
-
-            return process.ExitCode;
-        }
-
-        private static string RunProcessGetOutput(string exe, string arguments)
-        {
-            var startInfo = new ProcessStartInfo(exe, arguments)
-            {
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                EnvironmentVariables = { ["OPENSSL_CONF"] = Path.GetFullPath(Constants.OpenSslConfig) }
-            };
-
-            var process = Process.Start(startInfo);
-
-            return process?.StandardOutput.ReadToEnd();
-        }
     }
 
     /// <summary>
