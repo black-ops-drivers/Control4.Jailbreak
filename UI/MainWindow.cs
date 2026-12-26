@@ -24,8 +24,6 @@ namespace Garry.Control4.Jailbreak.UI
                 System.IO.Directory.CreateDirectory(Constants.KeysFolder);
             }
 
-            System.IO.File.WriteAllBytes($"{Constants.CertsFolder}/openssl.cfg", Resources.openssl);
-
             Text += $@" v{Constants.Version} ({Constants.TargetComposerVersion} / {Constants.TargetOsVersion})";
 
             Director = new Director(this);
