@@ -115,6 +115,8 @@
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Utility\Sddp.cs" />
     <Compile Include="Utility\Sddp.DeviceResponse.cs" />
+    <Compile Include="Utility\CryptoProvider.cs" />
+    <Compile Include="Utility\AuthenticodeVerifier.cs" />
     <EmbeddedResource Include="UI\Jailbreak.resx">
       <DependentUpon>Jailbreak.cs</DependentUpon>
     </EmbeddedResource>
@@ -148,7 +150,6 @@
     <None Include="Resources\download.png" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="Resources\openssl.cfg" />
     <None Include="Resources\patch.png" />
   </ItemGroup>
   <ItemGroup>
